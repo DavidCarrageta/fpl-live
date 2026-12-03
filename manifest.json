@@ -1,0 +1,11 @@
+{
+  "name": "FPL Live",
+  "short_name": "FPL Live",
+  "start_url": "/",
+  "display": "standalone",
+  "background_color": "#37003c",
+  "theme_color": "#37003c",
+  "icons": [
+    { "src": "icon.svg", "sizes": "any", "type": "image/svg+xml", "purpose": "any maskable" }
+  ]
+}

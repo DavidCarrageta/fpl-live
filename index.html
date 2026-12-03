@@ -1,0 +1,247 @@
+<!doctype html>
+<html lang="pt">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>FPL Live</title>
+<link rel="manifest" href="manifest.json">
+<meta name="theme-color" content="#37003c">
+<style>
+  :root { --bg:#37003c; --card:#4a0a50; --accent:#00ff85; --text:#fff; --muted:#c9b3cc; }
+  * { box-sizing: border-box; }
+  body { margin:0; font-family: system-ui, sans-serif; background:var(--bg); color:var(--text); min-height:100vh; }
+  main { max-width:480px; margin:0 auto; padding:24px 16px 48px; }
+  h1 { font-size:28px; margin:8px 0 4px; }
+  h1 span { color:var(--accent); }
+  p.sub { color:var(--muted); margin:0 0 20px; }
+  .card { background:var(--card); border-radius:14px; padding:18px; margin-bottom:16px; }
+  label.f { display:block; font-weight:600; margin-bottom:6px; }
+  input[type=text], input[type=number] { width:100%; padding:12px; border-radius:10px; border:0; font-size:16px; }
+  .hint { color:var(--muted); font-size:13px; margin-top:6px; }
+  .ev { display:flex; align-items:center; gap:10px; padding:8px 0; }
+  .ev input { width:20px; height:20px; accent-color:var(--accent); }
+  button { width:100%; padding:14px; border:0; border-radius:10px; font-size:16px; font-weight:700; cursor:pointer; background:var(--accent); color:#37003c; margin-top:8px; }
+  button.sec { background:transparent; color:var(--text); border:1px solid var(--muted); }
+  #status { min-height:22px; margin-top:12px; font-size:14px; }
+  .ok { color:var(--accent); } .err { color:#ff8fa3; }
+  .hidden { display:none; }
+  .prow { display:flex; justify-content:space-between; align-items:center; padding:7px 0; border-bottom:1px solid rgba(255,255,255,.08); font-size:15px; }
+  .prow:last-child { border-bottom:0; }
+  .prow small { color:var(--muted); }
+  .tag { font-size:12px; padding:2px 8px; border-radius:999px; background:rgba(255,255,255,.12); margin-left:6px; }
+  .tag.imminent { background:var(--accent); color:#37003c; font-weight:700; }
+  .mine { color:var(--accent); font-weight:700; }
+  h3.p { margin:14px 0 4px; font-size:15px; color:var(--muted); }
+</style>
+</head>
+<body>
+<main>
+  <h1>FPL <span>Live</span></h1>
+  <p class="sub">Notificações em tempo real quando os teus jogadores fazem golos, assistências e mais.</p>
+
+  <div class="card" id="setup">
+    <label class="f" for="team">ID da tua equipa FPL</label>
+    <input id="team" type="number" inputmode="numeric" placeholder="ex.: 1234567">
+    <div class="hint">No site da FPL abre <b>Pontos</b>: o número no endereço (/entry/<b>1234567</b>/...) é o teu ID.</div>
+  </div>
+
+  <div class="card" id="events"></div>
+  <div class="card" id="priceopts"></div>
+
+  <div class="card">
+    <button id="enable">Ativar notificações</button>
+    <button id="test" class="sec hidden">Enviar notificação de teste</button>
+    <button id="disable" class="sec hidden">Desativar</button>
+    <div id="status"></div>
+  </div>
+
+  <div class="card" id="league">
+    <label class="f" for="leagueId">A tua mini-liga</label>
+    <input id="leagueId" type="number" inputmode="numeric" placeholder="ID da liga, ex.: 123456">
+    <div class="hint">No site da FPL abre <b>Ligas</b> &gt; a tua liga: o número no endereço (/leagues/<b>123456</b>/standings/c).</div>
+    <label class="ev"><input type="checkbox" id="resultAlert"> Avisar-me do resultado da jornada (liga head-to-head: ganhaste, perdeste ou empate)</label>
+    <button id="showLeague" class="sec">Ver classificação</button>
+    <div id="leagueTable"></div>
+  </div>
+
+  <div class="card" id="prices"><label class="f">Mudanças de preço</label><div class="hint">A carregar...</div></div>
+</main>
+
+<script>
+const $ = (id) => document.getElementById(id);
+const status = (msg, cls) => { $("status").textContent = msg; $("status").className = cls || ""; };
+let reg, currentSub, config;
+
+function b64ToUint8(b64) {
+  const pad = "=".repeat((4 - (b64.length % 4)) % 4);
+  const raw = atob((b64 + pad).replace(/-/g, "+").replace(/_/g, "/"));
+  return Uint8Array.from([...raw].map((c) => c.charCodeAt(0)));
+}
+function load(k, d) { try { return localStorage.getItem(k) ?? d; } catch (_) { return d; } }
+function save(k, v) { try { localStorage.setItem(k, v); } catch (_) {} }
+
+function selectedEvents() {
+  return [...document.querySelectorAll("#events input[data-ev]:checked")].map((i) => i.dataset.ev);
+}
+
+function selectedLevels() {
+  return [...document.querySelectorAll("#priceopts input[data-pl]:checked")].map((i) => i.dataset.pl);
+}
+
+function money(c) { return "£" + (c / 10).toFixed(1) + "m"; }
+function esc(s) { return String(s).replace(/[&<>"]/g, (c) => ({ "&": "&amp;", "<": "&lt;", ">": "&gt;", '"': "&quot;" }[c])); }
+
+async function loadPrices() {
+  try {
+    const team = load("team", "") || $("team").value.trim();
+    const d = await (await fetch("/api/prices" + (team ? "?team=" + encodeURIComponent(team) : ""))).json();
+    const row = (r, up) => {
+      const lvl = r.level === "imminent" ? "<span class='tag imminent'>iminente</span>"
+        : r.level === "almost" ? "<span class='tag'>quase</span>" : "";
+      return `<div class="prow"><span class="${r.mine ? "mine" : ""}">${r.mine ? "★ " : ""}${esc(r.name)}${lvl}</span>` +
+        `<span>${money(r.cost)} <small>${up ? "▲" : "▼"} ${r.progress}%</small></span></div>`;
+    };
+    const list = (arr, up) => arr.length ? arr.map((r) => row(r, up)).join("") : "<div class='hint'>Nada de relevante.</div>";
+    const changes = d.changes.length
+      ? d.changes.map((c) => {
+          const up = c.to > c.from;
+          return `<div class="prow"><span class="${c.mine ? "mine" : ""}">${c.mine ? "★ " : ""}${esc(c.name)}</span>` +
+            `<span>${money(c.from)} → ${money(c.to)} ${up ? "▲" : "▼"}</span></div>`;
+        }).join("")
+      : "<div class='hint'>Ainda sem mudanças registadas desde que o servidor arrancou.</div>";
+    $("prices").innerHTML =
+      "<label class='f'>Mudanças de preço</label>" +
+      "<h3 class='p'>A caminho de subir</h3>" + list(d.rising, true) +
+      "<h3 class='p'>A caminho de descer</h3>" + list(d.falling, false) +
+      "<h3 class='p'>Já mudaram</h3>" + changes +
+      "<div class='hint'>% = progresso estimado até à mudança. ★ = na tua equipa.</div>";
+  } catch (_) {
+    $("prices").innerHTML = "<label class='f'>Mudanças de preço</label><div class='hint'>Indisponível de momento.</div>";
+  }
+}
+
+async function loadLeague() {
+  const id = $("leagueId").value.trim();
+  if (!id) return;
+  save("league", id);
+  try {
+    const res = await fetch("/api/league?id=" + encodeURIComponent(id));
+    const d = await res.json();
+    if (!res.ok) { $("leagueTable").innerHTML = `<div class="hint err">${esc(d.error)}</div>`; return; }
+    const me = load("team", "");
+    $("leagueTable").innerHTML =
+      `<h3 class="p">${esc(d.name)}</h3>` +
+      d.results.map((r) => {
+        const mv = r.lastRank ? r.lastRank - r.rank : 0;
+        const arrow = mv > 0 ? `<small class="ok">▲${mv}</small>` : mv < 0 ? `<small class="err">▼${-mv}</small>` : "";
+        return `<div class="prow"><span class="${String(r.entry) === me ? "mine" : ""}">${r.rank}. ${esc(r.team)} ${arrow}<br><small>${esc(r.manager)}</small></span>` +
+          `<span style="text-align:right"><b>${r.total}</b> <small>pts</small><br><small>` +
+          (d.h2h ? `${r.won}V ${r.drawn}E ${r.lost}D · ${r.pointsFor} pts FPL` : `jornada: ${r.gwPoints}`) +
+          `</small></span></div>`;
+      }).join("");
+  } catch (_) {
+    $("leagueTable").innerHTML = '<div class="hint err">Indisponível de momento.</div>';
+  }
+}
+$("showLeague").onclick = loadLeague;
+
+function setActive(active) {
+  $("enable").textContent = active ? "Atualizar definições" : "Ativar notificações";
+  $("test").classList.toggle("hidden", !active);
+  $("disable").classList.toggle("hidden", !active);
+}
+
+async function init() {
+  if (!("serviceWorker" in navigator) || !("PushManager" in window)) {
+    status("Este navegador não suporta notificações push. No Android usa o Chrome.", "err");
+    $("enable").disabled = true;
+    return;
+  }
+  config = await (await fetch("/api/key")).json();
+  const saved = JSON.parse(load("events", "null") || "null") || config.defaults;
+  $("events").innerHTML =
+    "<label class='f'>Quando queres ser avisado?</label>" +
+    Object.entries(config.events).map(([k, v]) =>
+      `<label class="ev"><input type="checkbox" data-ev="${k}" ${saved.includes(k) ? "checked" : ""}> ${v.label}</label>`
+    ).join("") +
+    `<label class="ev"><input type="checkbox" id="bench" ${load("bench", "0") === "1" ? "checked" : ""}> Incluir suplentes</label>`;
+  $("team").value = load("team", "");
+
+  const PL = { almost: "Quase a subir/descer", imminent: "Mudança iminente (esta noite)", changed: "Já subiu/desceu" };
+  const savedP = JSON.parse(load("plevels", "null") || "null") || config.priceLevels;
+  $("priceopts").innerHTML =
+    "<label class='f'>Alertas de preço (jogadores da tua equipa)</label>" +
+    config.priceLevels.map((k) =>
+      `<label class="ev"><input type="checkbox" data-pl="${k}" ${savedP.includes(k) ? "checked" : ""}> ${PL[k]}</label>`
+    ).join("") +
+    "<div class='hint'>Previsões são estimativas baseadas nas transferências; a FPL não as publica.</div>";
+  loadPrices();
+  setInterval(loadPrices, 120000);
+  $("leagueId").value = load("league", "");
+  $("resultAlert").checked = load("ralert", "0") === "1";
+  if ($("leagueId").value) { loadLeague(); setInterval(loadLeague, 90000); }
+
+  reg =await navigator.serviceWorker.register("/sw.js");
+  await navigator.serviceWorker.ready;
+  currentSub = await reg.pushManager.getSubscription();
+  setActive(!!currentSub && !!load("team", ""));
+}
+
+$("enable").onclick = async () => {
+  const teamId = $("team").value.trim();
+  const events = selectedEvents();
+  if (!teamId) return status("Indica o ID da tua equipa.", "err");
+  const priceLevels = selectedLevels();
+  const leagueId = $("leagueId").value.trim();
+  const resultAlerts = $("resultAlert").checked;
+  if (resultAlerts && !leagueId) return status("Indica o ID da liga para receber o resultado da jornada.", "err");
+  if (!events.length && !priceLevels.length && !resultAlerts) return status("Escolhe pelo menos um alerta.", "err");
+  status("A ativar...");
+  try {
+    if ((await Notification.requestPermission()) !== "granted")
+      return status("Permissão de notificações recusada. Ativa-a nas definições do navegador.", "err");
+    currentSub = currentSub || (await reg.pushManager.subscribe({
+      userVisibleOnly: true,
+      applicationServerKey: b64ToUint8(config.key),
+    }));
+    const res = await fetch("/api/subscribe", {
+      method: "POST",
+      headers: { "Content-Type": "application/json" },
+      body: JSON.stringify({ subscription: currentSub, teamId, events, includeBench: $("bench").checked, priceLevels, leagueId, resultAlerts }),
+    });
+    const data = await res.json();
+    if (!res.ok) return status(data.error || "Erro ao ativar.", "err");
+    save("team", teamId); save("events", JSON.stringify(events)); save("bench", $("bench").checked ? "1" : "0"); save("plevels", JSON.stringify(priceLevels)); save("league", leagueId); save("ralert", resultAlerts ? "1" : "0");
+    loadPrices();
+    setActive(true);
+    status(`Ativo para "${data.teamName}" (${data.manager}). Carrega em teste para confirmar.`, "ok");
+  } catch (e) {
+    status("Erro: " + e.message, "err");
+  }
+};
+
+$("test").onclick = async () => {
+  const res = await fetch("/api/test", {
+    method: "POST", headers: { "Content-Type": "application/json" },
+    body: JSON.stringify({ endpoint: currentSub.endpoint }),
+  });
+  status(res.ok ? "Teste enviado. Devias receber já a notificação." : "Falhou. Carrega em 'Atualizar definições'.", res.ok ? "ok" : "err");
+};
+
+$("disable").onclick = async () => {
+  if (currentSub) {
+    await fetch("/api/unsubscribe", {
+      method: "POST", headers: { "Content-Type": "application/json" },
+      body: JSON.stringify({ endpoint: currentSub.endpoint }),
+    });
+    await currentSub.unsubscribe();
+    currentSub = null;
+  }
+  setActive(false);
+  status("Notificações desativadas.");
+};
+
+init();
+</script>
+</body>
+</html>
